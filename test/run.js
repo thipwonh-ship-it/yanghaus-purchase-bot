@@ -3,7 +3,7 @@ const fs = require('fs'), vm = require('vm'), path = require('path');
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
 const ctx = { console };
 vm.createContext(ctx);
-vm.runInContext(code + '\nthis.T={claimable_,planBillRows_,CLAIM_MS,fixYear_,normDocNo_,applyDoc_,buildFollowups_,billStatus_,docKind_,detectSupplier_,lastDay_,num_,ackSummary_,ackMode_,editDist_,docKind_,isCopy_,normDate_};', ctx);
+vm.runInContext(code + '\nthis.T={parseAck_,missedAckText_,claimable_,planBillRows_,CLAIM_MS,fixYear_,normDocNo_,applyDoc_,buildFollowups_,billStatus_,docKind_,detectSupplier_,lastDay_,num_,ackSummary_,ackMode_,editDist_,docKind_,isCopy_,normDate_};', ctx);
 const T = ctx.T;
 let fail = 0;
 const eq = (a, b, m) => { const ok = JSON.stringify(a) === JSON.stringify(b); if (!ok) { fail++; console.log('FAIL', m, '\n  got ', JSON.stringify(a), '\n  want', JSON.stringify(b)); } else console.log('ok  ', m); };
@@ -312,6 +312,18 @@ eq([T.fixYear_('2025-11-21', '2026-11-21'), T.fixYear_('2027-11-21', '2026-11-26
   eq([DN(b, { doc_no: 'IV04691100149', doc_date: '2026-11-26', total: 1650, seller: 'JST (หนองจอก)', seller_tax_id: '' }), b.map(x => x.no)], ['บิล IV04691100149', ['IV04691100149']], 'บิลจริงที่เปิดตามมา (JST สาขา ไม่มีเลขผู้เสียภาษี) → ลงตามปกติ บิลเดียว');
   eq([DN(b, { doc_no: 'IV691100500', doc_date: '2026-11-26', total: 900, seller_tax_id: '0105556095450' }), DN(b, { doc_no: 'IV691100501', doc_date: '2026-11-26', total: 901, seller_tax_id: '0105556095458' }), b.length], ['บิล IV691100500', 'บิล IV691100501', 3], 'เลขผู้เสียภาษีเจสตาร์แม็กซ์ (รวมอ่านผิด 1 ตัว) → ลงเป็นบิล ไม่ข้าม');
   eq([/^ข้าม/.test(DN(b, { doc_no: 'IV691100502', doc_date: '2026-11-26', total: 902, seller_tax_id: '0105563102270' })), b.length], [true, 3], 'เลขรูปแบบปกติแต่เลขผู้เสียภาษีเป็นของบริษัทอื่น → ข้าม');
+}
+
+// ---- ตอบในกลุ่มไม่ทัน → แจ้งเจ้าของ (30 พ.ย.) ----
+{
+  const now = 1800000000000;
+  eq([T.parseAck_('', now).state, T.parseAck_('key|' + (now - 5000) + '|tok|en', now), T.parseAck_('key|' + (now - 91000) + '|t', now).state, T.parseAck_('NOREPLY|key', now)],
+     ['none', { state: 'pending', mode: 'key', ms: now - 5000, token: 'tok|en' }, 'stale', { state: 'noreply', mode: 'key' }], 'เครื่องหมายคอลัมน์ 20: ว่าง / รอตอบ / หมดเวลา / NOREPLY');
+  const items = [{ status: 'DONE', kind: 'tax_invoice', no: 'IV691100302', result: 'จับคู่บิล IV04691100149' }, { status: 'DONE', kind: 'tax_invoice', no: 'IV691100313', result: 'จับคู่บิล' }, { status: 'DONE', kind: 'delivery_note', no: 'IV1', result: 'บิล IV1' }, { status: 'SKIP' }];
+  eq(T.missedAckText_('เจสตาร์', items, 'key'), 'กลุ่ม เจสตาร์\n✅ เก็บใบกำกับภาษีแล้ว 2 ใบ: IV691100302, IV691100313', 'ข้อความแจ้งเจ้าของ: เฉพาะเอกสารสำคัญ ไม่มีบรรทัดขอบคุณ');
+  eq(T.missedAckText_('เจสตาร์', [{ status: 'DONE', kind: 'delivery_note', no: 'IV1', result: 'บิล IV1' }, { status: 'SKIP' }], 'key'), '', 'มีแต่ใบส่งของ/รูปอื่น (ปกติก็ไม่ตอบ) → ไม่แจ้ง');
+  eq(T.missedAckText_('ป.รุ่งโรจน์', [{ status: 'DONE', kind: 'receipt', no: 'IV6911-00062', result: 'เก็บไฟล์ (receipt)', quiet: true }], 'key'), '', 'ใบเสร็จ ป.รุ่งโรจน์ (เก็บเงียบ) → ไม่แจ้ง');
+  eq(T.missedAckText_('เจสตาร์', [{ status: 'NEW' }], 'key'), '', 'ยังอ่านไม่เสร็จ → ยังไม่แจ้ง');
 }
 
 console.log(fail ? '\n' + fail + ' รายการไม่ผ่าน' : '\nผ่านทั้งหมด');

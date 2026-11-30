@@ -24,6 +24,9 @@ const TAB_QUEUE = 'บอท-คิว';
 const TAB_TEXT  = 'บอท-ข้อความ';
 const TAB_BILL  = 'ทะเบียนบิลซื้อ';
 const TAB_FOLLOW = 'ตามใบกำกับ';
+const TAB_LOG = 'บอท-บันทึก';        // บันทึกเหตุผิดปกติ (อ่านช้า ตอบไม่ทัน Gemini/LINE ตอบผิดปกติ) ไว้หาสาเหตุย้อนหลัง
+const LOG_HEAD = ['เวลา', 'เหตุการณ์', 'รายละเอียด'];
+const LOG_KEEP = 500;
 const INBOX_NAME = '_YH-Purchase-inbox';
 const SUB_VAT = 'ภาษีซื้อ';
 const SUB_DOCS = 'เอกสารซื้อ';
@@ -513,6 +516,21 @@ const KIND_TAG = { tax_invoice: 'ใบกำกับภาษี', delivery_no
   quotation: 'ใบเสนอราคา', order_ack: 'ใบรับจอง', credit_request: 'ใบขอวงเงิน', transfer_slip: 'สลิปโอน', platform_order: 'ออเดอร์' };
 
 /* คอลัมน์ ตอบรับในแชท → '' (ไม่ตอบ) | 'key' (เฉพาะ ใบกำกับภาษี/ใบเสร็จรับเงิน ที่อ่านสำเร็จ) | 'all' (ทุกไฟล์) */
+/* คอลัมน์ 20 ของคิว: 'โหมด|ms|replyToken' = รอตอบรับ · 'NOREPLY|โหมด' = ควรได้ตอบรับแต่ตอบในกลุ่มไม่ทันแล้ว (รออ่านเสร็จแล้ว push แจ้งเจ้าของ) */
+function parseAck_(cell, nowMs) {
+  const t = String(cell || '');
+  if (!t) return { state: 'none', mode: '' };
+  const p = t.split('|');
+  if (p[0] === 'NOREPLY') return { state: 'noreply', mode: p[1] || 'key' };
+  const ms = +p[1];
+  return { state: nowMs - ms > 90000 ? 'stale' : 'pending', mode: p[0], ms: ms, token: p.slice(2).join('|') };
+}
+/* ข้อความ push แจ้งเจ้าของเมื่อบอทเก็บเอกสารสำคัญแล้วแต่ตอบในกลุ่มไม่ได้ (Thipwon 30 พ.ย. 2026) — ว่าง = ไม่มีอะไรที่ควรตอบอยู่แล้ว ไม่ต้องแจ้ง */
+function missedAckText_(sourceName, items, mode) {
+  const lines = ackSummary_(items, mode).split('\n').filter(function (l) { return l && !/^(🙏|📥)/.test(l); });
+  return lines.length ? 'กลุ่ม ' + sourceName + '\n' + lines.join('\n') : '';
+}
+const MISSED_HEAD = '⚠️ บอทเก็บเอกสารแล้ว แต่ตอบรับในกลุ่มไม่ได้ (อ่านเสร็จช้ากว่า 1 นาที)\nถ้าต้องการให้คนส่งรู้ ตอบในกลุ่มเองได้ค่ะ\n\n';
 function ackMode_(v) {
   const t = String(v === true ? 'TRUE' : v || '').trim();
   if (/สำคัญ/.test(t)) return 'key';
@@ -563,6 +581,22 @@ function nextRow_(sh) {
 }
 function appendRow_(sh, row) { sh.getRange(nextRow_(sh), 1, 1, row.length).setValues([row]); }
 
+/* บันทึกเหตุผิดปกติ: สะสมในหน่วยความจำระหว่างรอบ แล้วเขียนแท็บ บอท-บันทึก ครั้งเดียวตอนจบรอบ (ล้มเหลวก็ไม่กระทบงานหลัก) */
+const DIAG = [];
+function diag_(type, detail) { try { DIAG.push([now_(), String(type), String(detail).slice(0, 500)]); } catch (e) {} }
+function flushDiag_(ss) {
+  if (!DIAG.length) return;
+  const rows = DIAG.splice(0, DIAG.length);
+  try {
+    withLock_(function () {
+      let sh = ss.getSheetByName(TAB_LOG);
+      if (!sh) { sh = ss.insertSheet(TAB_LOG); sh.getRange(1, 1, 1, LOG_HEAD.length).setValues([LOG_HEAD]).setFontWeight('bold'); sh.setFrozenRows(1); sh.getRange(2, 1, sh.getMaxRows() - 1, 1).setNumberFormat('@'); }
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, LOG_HEAD.length).setValues(rows);
+      const extra = sh.getLastRow() - 1 - LOG_KEEP;
+      if (extra > 50) sh.deleteRows(2, extra);
+    });
+  } catch (err) { console.error('flushDiag ' + err); }
+}
 function withLock_(fn) {
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -690,9 +724,11 @@ function handleEvent_(ss, cfg, ev, acks) {
 const ACK_MAX = 20;
 function ackCollect_() {
   const lock = LockService.getUserLock();
-  if (!lock.tryLock(25000)) return;                              // มีผู้รวมทำงานอยู่ — เขาจะเห็นแถวของเราเอง
+  if (!lock.tryLock(25000)) { diag_('รอคิวตอบรับไม่ได้', 'รอบก่อนหน้ายังทำงานเกิน 25 วินาที (เอกสารยังอยู่ในคิว รอบถัดไปอ่านต่อ)'); flushDiag_(ss_()); return; }   // มีผู้รวมทำงานอยู่ — เขาจะเห็นแถวของเราเอง
+  let ssRef = null;
   try {
     const ss = ss_(), q = ss.getSheetByName(TAB_QUEUE);
+    ssRef = ss;
     const t0 = Date.now();
     let pend = [], last = -1, stable = 0;
     while (Date.now() - t0 < 10000) {
@@ -702,9 +738,10 @@ function ackCollect_() {
       if (pend.length === last) { if (++stable >= 2) break; } else { stable = 0; last = pend.length; }
       Utilities.sleep(1000);
     }
-    let sent = false;
+    let sent = false, lastRes = {};
+    const missed = [];
     const send = function (res) {
-      if (sent) return; sent = true;
+      if (sent) return; sent = true; lastRes = res || {};
       const now = Date.now(), groups = {};
       pend.forEach(function (p) {
         const g = groups[p.source] || (groups[p.source] = { mode: p.mode, ms: 0, token: '', items: [] });
@@ -713,33 +750,58 @@ function ackCollect_() {
       });
       for (const name in groups) {
         const g = groups[name];
-        try { const text = ackSummary_(g.items, g.mode); if (text && g.token && now - g.ms < 55000) replyText_(g.token, text); }
-        catch (err) { console.error('reply ' + err); }
+        try {
+          const text = ackSummary_(g.items, g.mode);
+          if (!text) continue;
+          const age = Math.round((now - g.ms) / 1000);
+          let ok = false;
+          if (g.token && now - g.ms < 55000) ok = replyText_(g.token, text) === 200;
+          else diag_('ตอบไม่ทัน', name + ': อ่านเสร็จหลังรับ ' + age + ' วินาที (เกิน 55)');
+          if (!ok) { const m = missedAckText_(name, g.items, g.mode); if (m) missed.push(m); }
+        } catch (err) { console.error('reply ' + err); diag_('ตอบรับผิดพลาด', name + ': ' + err); }
       }
     };
     const rows = pend.filter(function (p) { return p.status === 'NEW' && p.fileId; }).map(function (p) { return p.row; }).slice(0, ACK_MAX);
     try { if (rows.length) processRows_(ss, rows, t0 + 40000, send); } finally {
       send({});                                                   // ไม่มีอะไรให้อ่าน หรืออ่านล้มทั้งชุด ก็ยังตอบตามสถานะที่มี
-      pend.forEach(function (p) { q.getRange(p.row, 20).setValue(''); });
+      /* แถวที่อ่านเสร็จแล้วล้างเครื่องหมาย · แถวที่ยังอ่านไม่เสร็จ (หมดเวลา/Gemini ไม่ว่าง) ทำเครื่องหมาย NOREPLY ให้รอบตั้งเวลาแจ้งเจ้าของหลังอ่านเสร็จ */
+      let left = 0;
+      pend.forEach(function (p) {
+        const st = (lastRes[p.row] || {}).status || p.status;
+        const done = st === 'DONE' || st === 'SKIP';
+        if (!done) left++;
+        q.getRange(p.row, 20).setValue(done ? '' : 'NOREPLY|' + p.mode);
+      });
+      if (left) diag_('อ่านไม่ทันตอบ', pend[0].source + ': ' + left + ' จาก ' + pend.length + ' ไฟล์ยังอ่านไม่เสร็จใน ' + Math.round((Date.now() - t0) / 1000) + ' วินาที');
+      if (missed.length) alertAdmins_(ss, MISSED_HEAD + missed.join('\n\n'));
     }
-  } catch (err) { console.error('ackCollect ' + err); } finally { lock.releaseLock(); }
+  } catch (err) { console.error('ackCollect ' + err); diag_('ackCollect ผิดพลาด', err); } finally { lock.releaseLock(); if (ssRef) flushDiag_(ssRef); }
 }
 
 /* แถวในคิวที่ยังรอตอบรับ (ทิ้งของค้างเกิน 90 วินาที เช่นสคริปต์ล่มรอบก่อน) */
 function pendingAcks_(q) {
   const v = q.getDataRange().getDisplayValues(), now = Date.now(), out = [];
   for (let i = 1; i < v.length; i++) {
-    if (!v[i][19]) continue;
-    const p = String(v[i][19]).split('|'), ms = +p[1];
-    if (now - ms > 90000) { q.getRange(i + 1, 20).setValue(''); continue; }
-    out.push({ row: i + 1, source: v[i][1], mode: p[0], ms: ms, token: p.slice(2).join('|'), status: v[i][7], fileId: v[i][6], kind: v[i][8], no: v[i][10], result: v[i][15] });
+    const a = parseAck_(v[i][19], now);
+    if (a.state === 'none' || a.state === 'noreply') continue;
+    if (a.state === 'stale') {
+      /* หมดเวลาตอบแล้ว: ถ้ายังอ่านไม่เสร็จ ทำเครื่องหมายไว้ให้รอบตั้งเวลา push แจ้งเจ้าของหลังอ่านเสร็จ */
+      const waiting = /^(NEW|READING)/.test(v[i][7]);
+      q.getRange(i + 1, 20).setValue(waiting ? 'NOREPLY|' + a.mode : '');
+      if (waiting) diag_('ตอบไม่ทัน', 'คิวแถว ' + (i + 1) + ' จาก ' + v[i][1] + ' รอเกิน 90 วินาทียังอ่านไม่เสร็จ');
+      continue;
+    }
+    out.push({ row: i + 1, source: v[i][1], mode: a.mode, ms: a.ms, token: a.token, status: v[i][7], fileId: v[i][6], kind: v[i][8], no: v[i][10], result: v[i][15] });
   }
   return out;
 }
 
 function replyText_(token, text) {
-  UrlFetchApp.fetch('https://api.line.me/v2/bot/message/reply', { method: 'post', contentType: 'application/json',
+  const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/reply', { method: 'post', contentType: 'application/json',
     headers: { Authorization: 'Bearer ' + prop_('LINE_TOKEN') }, payload: JSON.stringify({ replyToken: token, messages: [{ type: 'text', text: String(text).slice(0, 4900) }] }), muteHttpExceptions: true });
+  const code = res.getResponseCode();
+  if (code !== 200) diag_('LINE reply ไม่สำเร็จ', code + ' ' + res.getContentText().slice(0, 150));
+  return code;
 }
 
 /* =====================================================================
@@ -843,10 +905,12 @@ function readDocsParallel_(files) {
           generationConfig: { temperature: 0, responseMimeType: 'application/json' } }) });
     });
     if (!reqs.length) return out;
+    const t1 = Date.now(), bad = [];
     UrlFetchApp.fetchAll(reqs).forEach(function (res, j) {
-      try { if (res.getResponseCode() === 200) { const d = parseGemini_(res.getContentText()); out[idx[j]] = Array.isArray(d) ? d[0] : d; } } catch (e) {}
+      try { if (res.getResponseCode() === 200) { const d = parseGemini_(res.getContentText()); out[idx[j]] = Array.isArray(d) ? d[0] : d; } else bad.push(res.getResponseCode()); } catch (e) { bad.push('อ่านคำตอบไม่ได้'); }
     });
-  } catch (err) { console.error('parallel ' + err); }
+    if (bad.length || Date.now() - t1 > 30000) diag_('Gemini อ่านพร้อมกัน', reqs.length + ' ไฟล์ ใช้ ' + Math.round((Date.now() - t1) / 1000) + ' วินาที' + (bad.length ? ' · ไม่สำเร็จ ' + bad.length + ' (' + bad.join(', ') + ')' : '') + ' · รุ่น ' + model);
+  } catch (err) { console.error('parallel ' + err); diag_('Gemini อ่านพร้อมกันผิดพลาด', err); }
   return out;
 }
 
@@ -912,7 +976,8 @@ function processQueue() {
   /* ใช้ user lock (กันรันซ้อนกันเอง) คนละตัวกับ script lock ของ webhook — ไม่งั้น webhook จะรอคิวอ่าน Gemini จนหมดเวลาแล้วเอกสารหาย */
   const lock = LockService.getUserLock();
   if (!lock.tryLock(1000)) return;
-  try { processRows_(ss_(), null, 0); } finally { lock.releaseLock(); }
+  const ss = ss_();
+  try { processRows_(ss, null, 0); } catch (err) { diag_('processQueue ผิดพลาด', err); throw err; } finally { lock.releaseLock(); flushDiag_(ss); }
 }
 
 /* อ่านเอกสารในคิว — onlyRows = เลขแถวที่ต้องการ (ตอบรับทันที) หรือ null = แถว NEW ทั้งหมดไม่เกิน BATCH
@@ -927,6 +992,7 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
   for (let i = 1; i < v.length && cand.length < cap; i++) {
     if (!claimable_(v[i][7], t0) || !v[i][6]) continue;
     if (onlyRows && onlyRows.indexOf(i + 1) < 0) continue;
+    if (!onlyRows && parseAck_(v[i][19], t0).state === 'pending') continue;   // เพิ่งเข้ามา รอบตอบรับทันทีกำลังจะอ่าน — รอบตั้งเวลาไม่แย่ง
     cand.push(i);
   }
   if (!cand.length) { if (afterRead) afterRead(out); return out; }
@@ -953,9 +1019,11 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
   const files = todo.map(function (i) { try { return DriveApp.getFileById(v[i][6]); } catch (e) { return null; } });
   const pre = todo.length > 1 ? readDocsParallel_(files) : [];
   const plan = [];
+  let late = 0;
+  if (todo.length > 1 && pre.filter(function (x) { return !x; }).length) diag_('อ่านพร้อมกันไม่ครบ', 'ได้ ' + pre.filter(function (x) { return x; }).length + ' จาก ' + todo.length + ' ไฟล์ ใช้ ' + Math.round((Date.now() - t0) / 1000) + ' วินาที → อ่านทีละใบต่อ');
   todo.forEach(function (i, k) {
     const row = i + 1, tries = num_(v[i][17]) + 1;
-    if (!pre[k] && deadline && Date.now() > deadline) return;      // หมดเวลา: ปล่อยเป็น NEW ให้รอบถัดไป
+    if (!pre[k] && deadline && Date.now() > deadline) { late++; return; }      // หมดเวลา: ปล่อยเป็น NEW ให้รอบถัดไป
     try {
       const file = files[k] || DriveApp.getFileById(v[i][6]);
       const doc = pre[k] || readDoc_(file) || {};
@@ -1008,6 +1076,7 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
     } catch (err) {
       /* เพดาน Gemini เต็ม/ระบบไม่ว่าง (429, 503): ไม่นับเป็นความผิดพลาดของเอกสาร ลองใหม่รอบถัดไปได้เรื่อย ๆ */
       const busy = /Gemini (429|503)/.test(String(err));
+      diag_(busy ? 'Gemini ไม่ว่าง' : 'อ่านไม่ผ่าน', 'คิวแถว ' + row + ' (ครั้งที่ ' + tries + '): ' + String(err).slice(0, 200));
       plan.push({ row: row, err: String(err).slice(0, 200), tries: busy ? tries - 1 : tries, source: v[i][1], received: v[i][0], fileId: v[i][6] });
       out[row] = { status: 'ERR' };
     }
@@ -1033,6 +1102,21 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
   });
   release();
   writeBills_(ss, bills);
+  if (late) diag_('อ่านไม่ทันเวลา', late + ' จาก ' + todo.length + ' ไฟล์ยังไม่ได้อ่านเมื่อครบ ' + Math.round((Date.now() - t0) / 1000) + ' วินาที (ปล่อยให้รอบถัดไป)');
+  else if (Date.now() - t0 > 45000) diag_('รอบอ่านช้า', todo.length + ' ไฟล์ ใช้ ' + Math.round((Date.now() - t0) / 1000) + ' วินาที');
+  /* รอบตั้งเวลา: เอกสารที่ควรได้ตอบรับในกลุ่มแต่ตอบไม่ทัน → push แจ้งเจ้าของ (แชทส่วนตัว) ครั้งเดียว แล้วล้างเครื่องหมาย */
+  if (!onlyRows) {
+    const groups = {};
+    todo.forEach(function (i) {
+      const a = parseAck_(v[i][19], Date.now()), o = out[i + 1];
+      if (a.state === 'none' || !o || (o.status !== 'DONE' && o.status !== 'SKIP')) return;
+      (groups[v[i][1]] = groups[v[i][1]] || { mode: a.mode, items: [] }).items.push(o);
+      try { q.getRange(i + 1, 20).setValue(''); } catch (e) {}
+    });
+    const missed = [];
+    for (const name in groups) { const m = missedAckText_(name, groups[name].items, groups[name].mode); if (m) missed.push(m); }
+    if (missed.length) alertAdmins_(ss, MISSED_HEAD + missed.join('\n\n'));
+  }
 
   /* อ่านไม่ผ่านครบ MAX_TRIES → แจ้งคนทางแชทส่วนตัว ข้อความเดียวต่อรอบ */
   const dead = plan.filter(function (p) { return p.err && p.tries >= MAX_TRIES; });
@@ -1120,8 +1204,11 @@ function alertAdmins_(ss, text, throttleKey) {
 /* push ได้เฉพาะ userId (แชท 1:1) — ห้ามส่งเข้ากลุ่ม */
 function pushText_(to, text) {
   if (!/^U[0-9a-f]{32}$/.test(String(to))) throw new Error('ส่งได้เฉพาะ userId');
-  UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', { method: 'post', contentType: 'application/json',
+  const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', { method: 'post', contentType: 'application/json',
     headers: { Authorization: 'Bearer ' + prop_('LINE_TOKEN') }, payload: JSON.stringify({ to: to, messages: [{ type: 'text', text: String(text).slice(0, 4900) }] }), muteHttpExceptions: true });
+  const code = res.getResponseCode();
+  if (code !== 200) diag_('LINE push ไม่สำเร็จ', code + ' ' + res.getContentText().slice(0, 150));
+  return code;
 }
 
 /* =====================================================================
