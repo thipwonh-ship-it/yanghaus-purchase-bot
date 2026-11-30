@@ -145,6 +145,30 @@ function newBill_(key, supplier) {
   return { key: key, supplier: supplier, date: '', no: '', amount: 0, hasDN: false, srcLink: '', paid: 0, payDate: '', payRef: '',
     invNo: '', invDate: '', invAmount: 0, invLink: '', original: false, status: '', review: '', updated: '', _row: 0, _dirty: true };
 }
+/* กันบอทรันซ้อน (เคสจริง 26 พ.ย.: สลิปใบเดียวถูกอ่าน 2 รอบ เกิดแถวซ้ำในทะเบียน)
+ * แถวคิวที่กำลังอ่านมีสถานะ READING|<เวลา ms> · ค้างเกิน 5 นาที (รอบนั้นล่ม) ถือว่าว่าง หยิบใหม่ได้ */
+const CLAIM_MS = 5 * 60 * 1000;
+function claimable_(status, nowMs) {
+  const t = String(status || '');
+  if (t === 'NEW') return true;
+  const m = /^READING\|(\d+)$/.exec(t);
+  return !!m && nowMs - (+m[1]) > CLAIM_MS;
+}
+/* หาแถวที่จะเขียนของแต่ละบิลจาก "คีย์ในชีทตอนนี้" ไม่ใช้เลขแถวที่จำไว้ตอนอ่าน (คนอาจลบ/แทรกแถว หรืออีกรอบเพิ่มแถวไปแล้ว)
+ * keys = คอลัมน์คีย์ทั้งคอลัมน์ (index 0 = แถว 1) · บิลที่ถูกเปลี่ยนคีย์ระหว่างรอบหาจากคีย์เดิม (_key0) · ไม่เจอ = ต่อท้าย */
+function planBillRows_(keys, bills) {
+  const map = {}; let last = 0;
+  for (let i = 0; i < keys.length; i++) { const k = String(keys[i] || ''); if (!k) continue; last = i + 1; if (i > 0 && !(k in map)) map[k] = i + 1; }
+  let next = Math.max(last, 1) + 1;
+  bills.forEach(function (b) {
+    if (!b._dirty) return;
+    const row = map[b._key0 || b.key] || map[b.key] || 0;
+    b._isNew = !row;
+    b._row = row || next++;
+    map[b.key] = b._row;
+  });
+  return bills;
+}
 function findBill_(bills, key) { for (const b of bills) if (b.key === key) return b; return null; }
 function getBill_(bills, key, supplier) {
   let b = findBill_(bills, key);
@@ -777,17 +801,23 @@ function readBills_(ss) {
     const r = v[i]; if (!r[0]) continue;
     out.push({ key: r[0], supplier: supplierKey_(r[1]), date: r[2], no: r[3], amount: num_(r[4]), hasDN: /TRUE/i.test(r[5]), srcLink: r[6],
       paid: num_(r[7]), payDate: r[8], payRef: r[9], invNo: r[10], invDate: r[11], invAmount: num_(r[12]), invLink: r[13],
-      original: /TRUE/i.test(r[14]), status: r[15], review: r[16], updated: r[17], _row: i + 1, _dirty: false });
+      original: /TRUE/i.test(r[14]), status: r[15], review: r[16], updated: r[17], _row: i + 1, _key0: r[0], _dirty: false });
   }
   return out;
 }
 function supplierKey_(name) { for (const k in SUPPLIERS) if (SUPPLIERS[k].name === name || k === name) return k; return 'OTHER'; }
 function writeBills_(ss, bills) {
+  if (!bills.some(function (b) { return b._dirty; })) return;
+  withLock_(function () { writeBillsLocked_(ss, bills); });
+}
+function writeBillsLocked_(ss, bills) {
   const sh = ss.getSheetByName(TAB_BILL);
+  SpreadsheetApp.flush();
+  planBillRows_(sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), 1).getDisplayValues().map(function (r) { return r[0]; }), bills);
   bills.forEach(function (b) {
     if (!b._dirty) return;
     /* "ยกเลิก" และ "ได้ตัวจริง" เป็นของคน: อ่านค่าล่าสุดจากชีทก่อนเขียน ไม่ทับ */
-    if (b._row) {
+    if (!b._isNew) {
       const cur = sh.getRange(b._row, 15, 1, 2).getDisplayValues()[0];
       b.original = /TRUE/i.test(cur[0]);
       if (cur[1] === 'ยกเลิก') b.status = 'ยกเลิก';
@@ -796,10 +826,9 @@ function writeBills_(ss, bills) {
     b.updated = now_();
     const row = [b.key, SUPPLIERS[b.supplier] ? SUPPLIERS[b.supplier].name : b.supplier, b.date, b.no, b.amount || '', b.hasDN, b.srcLink,
       b.paid || '', b.payDate, b.payRef, b.invNo, b.invDate, b.invAmount || '', b.invLink, b.original, b.status, b.review, b.updated];
-    if (!b._row) { b._row = nextRow_(sh); }
     sh.getRange(b._row, 1, 1, row.length).setValues([row]);
     sh.getRange(b._row, 6).insertCheckboxes(); sh.getRange(b._row, 15).insertCheckboxes();
-    b._dirty = false;
+    b._dirty = false; b._key0 = b.key;
   });
 }
 
@@ -834,13 +863,25 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
   const out = {};
   const q = ss.getSheetByName(TAB_QUEUE);
   const v = q.getDataRange().getDisplayValues();
-  const todo = [], cap = onlyRows ? ACK_MAX : BATCH;
-  for (let i = 1; i < v.length && todo.length < cap; i++) {
-    if (v[i][7] !== 'NEW' || !v[i][6]) continue;
+  const cand = [], cap = onlyRows ? ACK_MAX : BATCH, t0 = Date.now();
+  for (let i = 1; i < v.length && cand.length < cap; i++) {
+    if (!claimable_(v[i][7], t0) || !v[i][6]) continue;
     if (onlyRows && onlyRows.indexOf(i + 1) < 0) continue;
-    todo.push(i);
+    cand.push(i);
   }
+  if (!cand.length) { if (afterRead) afterRead(out); return out; }
+  /* จองแถวก่อนอ่าน ภายใต้ script lock (ตัวเดียวกับ webhook): อ่านสถานะล่าสุดอีกครั้ง แถวที่รอบอื่นจองไปแล้วข้าม */
+  const claim = 'READING|' + t0;
+  const todo = withLock_(function () {
+    return cand.filter(function (i) {
+      const cell = q.getRange(i + 1, 8);
+      if (!claimable_(cell.getDisplayValue(), Date.now())) return false;
+      cell.setValue(claim); return true;
+    });
+  });
   if (!todo.length) { if (afterRead) afterRead(out); return out; }
+  /* แถวที่จองแล้วแต่รอบนี้ไม่ได้อ่าน (หมดเวลา) ต้องคืนเป็น NEW ก่อนจบ */
+  const release = function () { todo.forEach(function (i) { if (!out[i + 1]) { try { q.getRange(i + 1, 8).setValue('NEW'); } catch (e) {} } }); };
   const bills = readBills_(ss);
   const seen = {};                                             // กันเอกสารซ้ำ: ซัพพลายเออร์ + ชนิด + เลขที่
   for (let i = 1; i < v.length; i++) {
@@ -930,6 +971,7 @@ function processRows_(ss, onlyRows, deadline, afterRead) {
       try { if (p.row && p.tries) { q.getRange(p.row, 8).setValue(p.tries >= MAX_TRIES ? 'ERR' : 'NEW'); q.getRange(p.row, 18, 1, 2).setValues([[p.tries, 'เก็บไม่สำเร็จ: ' + String(err).slice(0, 160)]]); if (p.tries >= MAX_TRIES) { p.err = String(err); p.fileId = p.file ? p.file.getId() : ''; p.source = ''; } } } catch (e2) {}
     }
   });
+  release();
   writeBills_(ss, bills);
 
   /* อ่านไม่ผ่านครบ MAX_TRIES → แจ้งคนทางแชทส่วนตัว ข้อความเดียวต่อรอบ */

@@ -3,7 +3,7 @@ const fs = require('fs'), vm = require('vm'), path = require('path');
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
 const ctx = { console };
 vm.createContext(ctx);
-vm.runInContext(code + '\nthis.T={fixYear_,normDocNo_,applyDoc_,buildFollowups_,billStatus_,docKind_,detectSupplier_,lastDay_,num_,ackSummary_,ackMode_,editDist_,docKind_,isCopy_,normDate_};', ctx);
+vm.runInContext(code + '\nthis.T={claimable_,planBillRows_,CLAIM_MS,fixYear_,normDocNo_,applyDoc_,buildFollowups_,billStatus_,docKind_,detectSupplier_,lastDay_,num_,ackSummary_,ackMode_,editDist_,docKind_,isCopy_,normDate_};', ctx);
 const T = ctx.T;
 let fail = 0;
 const eq = (a, b, m) => { const ok = JSON.stringify(a) === JSON.stringify(b); if (!ok) { fail++; console.log('FAIL', m, '\n  got ', JSON.stringify(a), '\n  want', JSON.stringify(b)); } else console.log('ok  ', m); };
@@ -208,6 +208,26 @@ eq([T.fixYear_('2025-11-21', '2026-11-21'), T.fixYear_('2027-11-21', '2026-11-26
     T.fixYear_('2026-12-28', '2027-01-03'), T.fixYear_('2027-12-28', '2027-01-03'), T.fixYear_('2025-03-10', '2026-11-26'), T.fixYear_('', '2026-11-26')],
    ['2026-11-21', '2026-11-21', '2026-11-20', '2026-12-28', '2026-12-28', '2025-03-10', ''],
    'ปีผิด: 2025→2026 · ปีอนาคต→ปีนี้ · ปกติไม่แตะ · ข้ามปีใหม่ใช้ปีก่อน · แก้แล้วยังไม่สมเหตุผล = คืนค่าเดิม');
+
+// ---- กันรันซ้อน (ชุด ก ข้อ 1) ----
+{
+  const now = 1800000000000;
+  eq([T.claimable_('NEW', now), T.claimable_('READING|' + (now - 1000), now), T.claimable_('READING|' + (now - T.CLAIM_MS - 1), now), T.claimable_('DONE', now), T.claimable_('', now)],
+     [true, false, true, false, false], 'จองแถวคิว: NEW หยิบได้ · กำลังอ่านข้าม · ค้างเกิน 5 นาทีหยิบใหม่ · DONE ไม่หยิบ');
+  const B = (key, row, dirty, key0) => ({ key, _row: row, _dirty: dirty, _key0: key0 === undefined ? key : key0 });
+  // เคสจริง 26 พ.ย.: สองรอบอ่านสลิปใบเดียวกัน รอบแรกเพิ่มแถวไปแล้ว รอบสองต้องเขียนทับแถวเดิม ไม่เพิ่มแถว
+  let bs = T.planBillRows_(['คีย์', 'A', 'B', 'PRR|SLIP|X'], [B('PRR|SLIP|X', 0, true, '')]);
+  eq([bs[0]._row, bs[0]._isNew], [4, false], 'รอบที่สองเจอคีย์เดิมในชีท → เขียนแถวเดิม ไม่เกิดแถวซ้ำ');
+  bs = T.planBillRows_(['คีย์', 'A', 'B'], [B('N1', 0, true, ''), B('A', 2, false), B('N2', 0, true, '')]);
+  eq(bs.map(b => b._row), [4, 2, 5], 'บิลใหม่ 2 ใบต่อท้ายคนละแถว');
+  // คนลบแถว 2 ระหว่างรอบ: บิล B ที่จำไว้ว่าอยู่แถว 3 ต้องตามไปแถว 2
+  bs = T.planBillRows_(['คีย์', 'B', 'C'], [B('B', 3, true), B('C', 4, true)]);
+  eq(bs.map(b => b._row), [2, 3], 'คนลบแถวระหว่างรอบ → หาแถวจากคีย์ ไม่เขียนผิดแถว');
+  bs = T.planBillRows_(['คีย์', 'JSTAR|OLD', 'Z'], [B('JSTAR|NEW', 2, true, 'JSTAR|OLD')]);
+  eq([bs[0]._row, bs[0]._isNew], [2, false], 'บิลที่ถูกแก้คีย์ → เขียนแถวเดิมของคีย์เก่า');
+  bs = T.planBillRows_(['คีย์', 'A', '', 'A'], [B('A', 4, true)]);
+  eq(bs[0]._row, 2, 'คีย์ซ้ำในชีท (ของเก่า) → ใช้แถวแรก');
+}
 
 console.log(fail ? '\n' + fail + ' รายการไม่ผ่าน' : '\nผ่านทั้งหมด');
 process.exit(fail ? 1 : 0);
