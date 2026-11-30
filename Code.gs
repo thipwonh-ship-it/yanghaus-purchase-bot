@@ -43,7 +43,8 @@ const TEXT_KEYWORDS = /สั่ง|ตัดยอด|ยอดเดือน|
 
 const BILL_HEAD = ['คีย์', 'ซัพพลายเออร์', 'วันที่บิล', 'เลขที่บิล', 'ยอด', 'มีใบส่งสินค้า', 'ลิงก์เอกสารต้นทาง',
   'จ่ายแล้ว', 'วันที่จ่าย', 'เลขใบเสร็จ/สลิป', 'เลขใบกำกับ', 'วันที่ใบกำกับ', 'ยอดใบกำกับ', 'ลิงก์ใบกำกับ',
-  'ได้ตัวจริง', 'สถานะ', 'รอตรวจ', 'อัปเดตล่าสุด'];
+  'ได้ตัวจริง', 'สถานะ', 'รอตรวจ', 'อัปเดตล่าสุด', 'เลขบิลยังไม่ยืนยัน'];
+const UNCONF = 'จากรูปใบกำกับ';   // คอลัมน์ S: เลขบิลนี้มาจากช่องอ้างอิงบนรูปใบกำกับอย่างเดียว ยังไม่เคยเห็นในใบส่งของ/รายงานค้าง/ใบเสร็จ (ว่าง = ยืนยันแล้ว)
 const QUEUE_HEAD = ['เวลารับ', 'แหล่ง', 'ซัพพลายเออร์', 'ผู้ส่ง', 'ชนิดข้อความ', 'messageId', 'fileId', 'สถานะ',
   'ชนิดเอกสาร', 'ผู้ขาย', 'เลขที่', 'วันที่เอกสาร', 'อ้างอิง', 'ยอด', 'VAT', 'ผลจับคู่', 'ลิงก์', 'ลองแล้ว', 'ข้อผิดพลาด', 'รอตอบรับ (ระบบใช้ชั่วคราว)'];
 const TEXT_HEAD = ['เวลา', 'แหล่ง', 'ซัพพลายเออร์', 'ผู้ส่ง', 'ข้อความ'];
@@ -143,7 +144,7 @@ function dropNote_(bill, note) {
 
 function newBill_(key, supplier) {
   return { key: key, supplier: supplier, date: '', no: '', amount: 0, hasDN: false, srcLink: '', paid: 0, payDate: '', payRef: '',
-    invNo: '', invDate: '', invAmount: 0, invLink: '', original: false, status: '', review: '', updated: '', _row: 0, _dirty: true };
+    invNo: '', invDate: '', invAmount: 0, invLink: '', original: false, status: '', review: '', updated: '', unconf: false, _row: 0, _dirty: true };
 }
 /* กันบอทรันซ้อน (เคสจริง 26 พ.ย.: สลิปใบเดียวถูกอ่าน 2 รอบ เกิดแถวซ้ำในทะเบียน)
  * แถวคิวที่กำลังอ่านมีสถานะ READING|<เวลา ms> · ค้างเกิน 5 นาที (รอบนั้นล่ม) ถือว่าว่าง หยิบใหม่ได้ */
@@ -234,6 +235,42 @@ function matchJstarBill_(bills, ref, total, date, invNo) {
   return { bill: null, how: '', note: '' };
 }
 
+/* หาบิลเจสตาร์ของเลข k ที่มาจากใบส่งของ / รายงานบิลค้าง / ใบเสร็จ (ชุด ก ข้อ 2 — Thipwon เลือก 30 พ.ย. 2026)
+ * เลขตรง → ใช้บิลนั้น (ถือว่ายืนยันเลขแล้ว)
+ * ไม่ตรง แต่มีบิล "ยังไม่ยืนยัน" (เกิดจากเลขอ้างอิงบนรูปใบกำกับ) ที่เลขต่าง ≤2 ตัว ยอดเท่ากัน วันที่ห่าง ≤4 วัน และ k คือเลขในเอกสารนี้ที่ใกล้บิลนั้นที่สุดเพียงเลขเดียว
+ *   → แก้เลขบิลนั้นเป็น k (เอกสารพิมพ์จากระบบแม่นกว่ารูปถ่าย) ขึ้นรอตรวจให้คนรู้
+ * นอกนั้น → สร้างบิลใหม่ ถ้ามีบิล "ยืนยันแล้ว" ที่เลขต่าง ≤2 ตัว ยอดเท่ากัน วันเดียวกัน ให้ติดป้ายว่าอาจเป็นบิลเดียวกัน (ไม่รวมเอง กันบิลจริงหาย)
+ * docLines = ทุกบรรทัดในเอกสารเดียวกัน [{no, amount, pre}] — เลขที่อยู่ในเอกสารเดียวกันไม่ถือเป็นบิลเดียวกัน · src = ชื่อเอกสารสำหรับหมายเหตุ */
+function resolveJstarBill_(bills, k, amount, date, docLines, src) {
+  const exact = findBill_(bills, 'JSTAR|' + k);
+  if (exact) { if (exact.unconf) { exact.unconf = false; exact._dirty = true; } return exact; }
+  const amt = num_(amount), inDoc = (docLines || []).map(function (l) { return l.no; });
+  const near = !amt ? [] : bills.filter(function (b) {
+    return b.supplier === 'JSTAR' && b.status !== 'ยกเลิก' && b.key.indexOf('JSTAR|INV|') !== 0 && b.key.indexOf('|NOINV|') < 0 &&
+      b.no !== k && inDoc.indexOf(b.no) < 0 && editDist_(b.no, k) <= 2 && sameAmt_(b.amount || b.invAmount, amt);
+  });
+  const days = function (b) { return (b.date && date) ? Math.abs(daysBetween_(b.date, date)) : 0; };
+  const loose = near.filter(function (b) {
+    if (!b.unconf || days(b) > 4) return false;
+    /* k ต้องเป็นเลขในเอกสารที่ใกล้บิลนี้ที่สุดเพียงเลขเดียว (เคสจริง: 235 ใกล้ทั้ง 238 และ 241 → เลือก 238) */
+    const dk = editDist_(b.no, k);
+    return !(docLines || []).some(function (l) {
+      return l.no !== k && !l.pre && sameAmt_(l.amount, amt) && editDist_(b.no, l.no) <= dk;
+    });
+  });
+  if (loose.length === 1) {
+    const b = loose[0], old = b.no;
+    b.key = 'JSTAR|' + k; b.no = k; b.unconf = false; b._dirty = true;
+    addNote_(b, 'แก้เลขบิลจาก ' + old + ' เป็น ' + k + ' ตาม' + src + ' (เลขเดิมมาจากรูปใบกำกับ) ตรวจอีกครั้ง');
+    return b;
+  }
+  const b = getBill_(bills, 'JSTAR|' + k, 'JSTAR');
+  const firm = near.filter(function (x) { return !x.unconf && days(x) === 0; });
+  const hint = firm.concat(near.filter(function (x) { return x.unconf && days(x) <= 4; }));
+  if (hint.length) addNote_(b, 'เลขใกล้เคียงบิล ' + hint.map(function (x) { return x.no; }).join(', ') + ' ยอดเท่ากัน อาจเป็นบิลเดียวกัน (' + src + 'อ่านเลขได้ ' + k + ') ตรวจแล้วลบแถวที่ไม่ใช่');
+  return b;
+}
+
 /* ใส่เอกสาร 1 ใบลงทะเบียนบิล — คืนข้อความผลจับคู่ (bills ถูกแก้ในที่) */
 function applyDoc_(bills, doc, supplier, link) {
   const kind = docKind_(doc);
@@ -258,7 +295,8 @@ function applyDoc_(bills, doc, supplier, link) {
     if (kind === 'delivery_note') {
       if (!no) return 'รอตรวจ: อ่านเลขใบส่งสินค้าไม่ได้';
       if (isClaim_(no)) return 'ข้าม: ยางเคลม/รับคืน ' + no;
-      const b = getBill_(bills, 'JSTAR|' + no, 'JSTAR');
+      const b = resolveJstarBill_(bills, no, total, date, [{ no: no, amount: total }], 'ใบส่งสินค้า');
+      b._dirty = true;
       b.no = no; b.date = date || b.date; b.hasDN = true; b.srcLink = link || b.srcLink;
       if (b.amount && !sameAmt_(b.amount, total)) addNote_(b, 'ยอดใบส่งสินค้า ' + fmtMoney_(total) + ' ไม่ตรงยอดเดิม ' + fmtMoney_(b.amount));
       else b.amount = total || b.amount;
@@ -266,9 +304,11 @@ function applyDoc_(bills, doc, supplier, link) {
     }
     if (kind === 'outstanding_report') {
       let n = 0;
+      const docLines = lines.map(function (l) { const k = normDocNo_(l.doc_no); return { no: k, amount: num_(l.amount), pre: !!findBill_(bills, 'JSTAR|' + k) }; });   // pre = มีบิลเลขนี้อยู่ก่อนอ่านเอกสารนี้
       lines.forEach(function (l) {
         const k = normDocNo_(l.doc_no); if (!k || isClaim_(k)) return;
-        const b = getBill_(bills, 'JSTAR|' + k, 'JSTAR');
+        const b = resolveJstarBill_(bills, k, l.amount, l.doc_date || '', docLines, 'รายงานบิลค้าง');
+        b._dirty = true;
         b.no = k; b.date = b.date || l.doc_date || '';
         if (!b.amount) b.amount = num_(l.amount);
         else if (!sameAmt_(b.amount, l.amount)) addNote_(b, 'ยอดในรายงานค้าง ' + fmtMoney_(l.amount) + ' ไม่ตรงยอดเดิม ' + fmtMoney_(b.amount));
@@ -278,9 +318,11 @@ function applyDoc_(bills, doc, supplier, link) {
     }
     if (kind === 'receipt') {
       let n = 0;
+      const docLines = lines.map(function (l) { const k = normDocNo_(l.doc_no); return { no: k, amount: num_(l.amount), pre: !!findBill_(bills, 'JSTAR|' + k) }; });   // pre = มีบิลเลขนี้อยู่ก่อนอ่านเอกสารนี้
       lines.forEach(function (l) {
         const k = normDocNo_(l.doc_no); if (!k || isClaim_(k)) return;
-        const b = getBill_(bills, 'JSTAR|' + k, 'JSTAR');
+        const b = resolveJstarBill_(bills, k, l.amount, l.doc_date || '', docLines, 'ใบเสร็จ');
+        b._dirty = true;
         b.no = k; b.date = b.date || l.doc_date || '';
         if (!b.amount) b.amount = num_(l.amount);
         if (addPayment_(b, no, date, num_(l.paid) || num_(l.amount))) n++;
@@ -296,8 +338,10 @@ function applyDoc_(bills, doc, supplier, link) {
       }
       /* รูปถ่ายในแชทอ่านเลขผิดได้ทั้งเลขใบกำกับและเลขอ้างอิง → ไม่เชื่อเลขอย่างเดียว ใช้ยอด + วันที่ช่วยยืนยัน (ดู matchJstarBill_) */
       const m = matchJstarBill_(bills, ref, total, date, no);
+      const fresh = !m.bill && !findBill_(bills, 'JSTAR|' + ref);
       const b = m.bill || getBill_(bills, 'JSTAR|' + ref, 'JSTAR');
       b._dirty = true;
+      if (fresh) b.unconf = true;                                   // เลขบิลมาจากช่องอ้างอิงบนรูปใบกำกับอย่างเดียว
       if (!m.bill) { b.no = ref; if (!jstarNoOk_(ref)) addNote_(b, 'เลขอ้างอิง ' + ref + ' ไม่ครบหลัก อาจอ่านผิด'); }
       b.date = b.date || date;
       const twin = bills.filter(function (x) { return x !== b && x.supplier === 'JSTAR' && x.invNo === no; })[0];
@@ -801,7 +845,7 @@ function readBills_(ss) {
     const r = v[i]; if (!r[0]) continue;
     out.push({ key: r[0], supplier: supplierKey_(r[1]), date: r[2], no: r[3], amount: num_(r[4]), hasDN: /TRUE/i.test(r[5]), srcLink: r[6],
       paid: num_(r[7]), payDate: r[8], payRef: r[9], invNo: r[10], invDate: r[11], invAmount: num_(r[12]), invLink: r[13],
-      original: /TRUE/i.test(r[14]), status: r[15], review: r[16], updated: r[17], _row: i + 1, _key0: r[0], _dirty: false });
+      original: /TRUE/i.test(r[14]), status: r[15], review: r[16], updated: r[17], unconf: !!String(r[18] || '').trim(), _row: i + 1, _key0: r[0], _dirty: false });
   }
   return out;
 }
@@ -814,6 +858,8 @@ function writeBillsLocked_(ss, bills) {
   const sh = ss.getSheetByName(TAB_BILL);
   SpreadsheetApp.flush();
   planBillRows_(sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), 1).getDisplayValues().map(function (r) { return r[0]; }), bills);
+  if (sh.getMaxColumns() < BILL_HEAD.length) sh.insertColumnsAfter(sh.getMaxColumns(), BILL_HEAD.length - sh.getMaxColumns());
+  if (!sh.getRange(1, BILL_HEAD.length).getDisplayValue()) sh.getRange(1, BILL_HEAD.length).setValue(BILL_HEAD[BILL_HEAD.length - 1]).setFontWeight('bold');
   bills.forEach(function (b) {
     if (!b._dirty) return;
     /* "ยกเลิก" และ "ได้ตัวจริง" เป็นของคน: อ่านค่าล่าสุดจากชีทก่อนเขียน ไม่ทับ */
@@ -825,7 +871,7 @@ function writeBillsLocked_(ss, bills) {
     if (b.status !== 'ยกเลิก') b.status = billStatus_(b);
     b.updated = now_();
     const row = [b.key, SUPPLIERS[b.supplier] ? SUPPLIERS[b.supplier].name : b.supplier, b.date, b.no, b.amount || '', b.hasDN, b.srcLink,
-      b.paid || '', b.payDate, b.payRef, b.invNo, b.invDate, b.invAmount || '', b.invLink, b.original, b.status, b.review, b.updated];
+      b.paid || '', b.payDate, b.payRef, b.invNo, b.invDate, b.invAmount || '', b.invLink, b.original, b.status, b.review, b.updated, b.unconf ? UNCONF : ''];
     sh.getRange(b._row, 1, 1, row.length).setValues([row]);
     sh.getRange(b._row, 6).insertCheckboxes(); sh.getRange(b._row, 15).insertCheckboxes();
     b._dirty = false; b._key0 = b.key;
