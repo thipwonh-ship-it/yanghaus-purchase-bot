@@ -288,5 +288,20 @@ eq([T.fixYear_('2025-11-21', '2026-11-21'), T.fixYear_('2027-11-21', '2026-11-26
   eq([view(b), b[0].hasDN], [['IV04691100118:19500/IV691100236 !'], true], 'ใบส่งของแก้เลขบิลที่ยังไม่ยืนยัน 115→118');
 }
 
+// ---- ใบลดหนี้/รับคืน RR… (ชุด ก ข้อ 3) — เคสจริงรายงานบิลค้าง 30 พ.ย. ----
+{
+  const J = (bs, d) => T.applyDoc_(bs, Object.assign({ customer_code: 'C-P124' }, d), 'JSTAR', 'L');
+  let b = [];
+  const r = J(b, { title: 'รายงานลูกหนี้ภาระบิลค้างชำระ', doc_type: 'outstanding_report', doc_no: 'FN103R1', doc_date: '2026-11-30', lines: [
+    { doc_no: 'RR01691100012', doc_date: '2026-11-28', amount: -3750, paid: 0 }, { doc_no: 'IV10691100128', doc_date: '2026-11-20', amount: 11150, paid: 0 },
+    { doc_no: 'IV01691100999', doc_date: '2026-11-28', amount: -100, paid: 0 }] });
+  eq([b.map(x => x.no), r], [['IV10691100128'], 'รายงานบิลค้าง 1 บิล (ข้ามใบลดหนี้/รับคืน 2)'], 'รายงานค้าง: บรรทัด RR และยอดติดลบไม่ลงเป็นบิล');
+  const r2 = J(b, { title: 'ใบเสร็จรับเงิน', doc_type: 'receipt', doc_no: 'RV9', doc_date: '2026-11-30', lines: [
+    { doc_no: 'IV10691100128', doc_date: '2026-11-20', amount: 11150, paid: 11150 }, { doc_no: 'RR01691100012', doc_date: '2026-11-28', amount: -3750, paid: -3750 }] });
+  eq([b.map(x => x.no + ':' + x.paid), r2], [['IV10691100128:11150'], 'ใบเสร็จ RV9 ตัดจ่าย 1 บิล (ข้ามใบลดหนี้/รับคืน 1)'], 'ใบเสร็จ: บรรทัด RR ไม่ลงเป็นบิล ยอดจ่ายบิลจริงไม่เพี้ยน');
+  eq([J(b, { title: 'ใบส่งสินค้า', doc_type: 'delivery_note', doc_no: 'RR01691100012', doc_date: '2026-11-28', total: 3750, vat: 0 }), b.length], ['ข้าม: ใบลดหนี้/รับคืน RR01691100012', 1], 'เอกสารเลข RR ที่ถูกอ่านเป็นใบส่งของ → ข้าม');
+  eq(/RR0169/.test(JSON.stringify(T.buildFollowups_(b, '2026-12-07', '2026-12-07'))), false, 'ไม่มี RR ไปโผล่ในรายการทวง');
+}
+
 console.log(fail ? '\n' + fail + ' รายการไม่ผ่าน' : '\nผ่านทั้งหมด');
 process.exit(fail ? 1 : 0);

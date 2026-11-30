@@ -65,6 +65,8 @@ function normDocNo_(s) {
 }
 /* เจสตาร์: เลข IVCM… = ยางเคลม/รับคืนสินค้า ไม่ใช่การซื้อ ไม่ต้องตามใบกำกับ (Thipwon 19 พ.ย. 2026) */
 function isClaim_(no) { return /^IVCM/.test(String(no || '')); }
+/* เจสตาร์: เลข RR… = ใบลดหนี้-รับคืนสินค้า หรือบรรทัดยอดติดลบในรายงาน/ใบเสร็จ ไม่ใช่บิลซื้อ — เจสตาร์หักลบยอดเอง ไม่ต้องตามใบกำกับ (Thipwon 30 พ.ย. 2026) */
+function isReturn_(no, amount) { return /^RR/.test(String(no || '')) || num_(amount) < 0; }
 function num_(v) { const n = parseFloat(String(v == null ? '' : v).replace(/[, ]/g, '')); return isFinite(n) ? n : 0; }
 function round2_(n) { return Math.round((n + Number.EPSILON) * 100) / 100; }
 function sameAmt_(a, b) { return Math.abs(num_(a) - num_(b)) <= 1; }
@@ -295,6 +297,7 @@ function applyDoc_(bills, doc, supplier, link) {
     if (kind === 'delivery_note') {
       if (!no) return 'รอตรวจ: อ่านเลขใบส่งสินค้าไม่ได้';
       if (isClaim_(no)) return 'ข้าม: ยางเคลม/รับคืน ' + no;
+      if (isReturn_(no, total)) return 'ข้าม: ใบลดหนี้/รับคืน ' + no;
       const b = resolveJstarBill_(bills, no, total, date, [{ no: no, amount: total }], 'ใบส่งสินค้า');
       b._dirty = true;
       b.no = no; b.date = date || b.date; b.hasDN = true; b.srcLink = link || b.srcLink;
@@ -303,10 +306,11 @@ function applyDoc_(bills, doc, supplier, link) {
       return 'บิล ' + no;
     }
     if (kind === 'outstanding_report') {
-      let n = 0;
+      let n = 0, skipped = 0;
       const docLines = lines.map(function (l) { const k = normDocNo_(l.doc_no); return { no: k, amount: num_(l.amount), pre: !!findBill_(bills, 'JSTAR|' + k) }; });   // pre = มีบิลเลขนี้อยู่ก่อนอ่านเอกสารนี้
       lines.forEach(function (l) {
         const k = normDocNo_(l.doc_no); if (!k || isClaim_(k)) return;
+        if (isReturn_(k, l.amount)) { skipped++; return; }
         const b = resolveJstarBill_(bills, k, l.amount, l.doc_date || '', docLines, 'รายงานบิลค้าง');
         b._dirty = true;
         b.no = k; b.date = b.date || l.doc_date || '';
@@ -314,20 +318,21 @@ function applyDoc_(bills, doc, supplier, link) {
         else if (!sameAmt_(b.amount, l.amount)) addNote_(b, 'ยอดในรายงานค้าง ' + fmtMoney_(l.amount) + ' ไม่ตรงยอดเดิม ' + fmtMoney_(b.amount));
         n++;
       });
-      return 'รายงานบิลค้าง ' + n + ' บิล';
+      return 'รายงานบิลค้าง ' + n + ' บิล' + (skipped ? ' (ข้ามใบลดหนี้/รับคืน ' + skipped + ')' : '');
     }
     if (kind === 'receipt') {
-      let n = 0;
+      let n = 0, skipped = 0;
       const docLines = lines.map(function (l) { const k = normDocNo_(l.doc_no); return { no: k, amount: num_(l.amount), pre: !!findBill_(bills, 'JSTAR|' + k) }; });   // pre = มีบิลเลขนี้อยู่ก่อนอ่านเอกสารนี้
       lines.forEach(function (l) {
         const k = normDocNo_(l.doc_no); if (!k || isClaim_(k)) return;
+        if (isReturn_(k, l.amount)) { skipped++; return; }
         const b = resolveJstarBill_(bills, k, l.amount, l.doc_date || '', docLines, 'ใบเสร็จ');
         b._dirty = true;
         b.no = k; b.date = b.date || l.doc_date || '';
         if (!b.amount) b.amount = num_(l.amount);
         if (addPayment_(b, no, date, num_(l.paid) || num_(l.amount))) n++;
       });
-      return 'ใบเสร็จ ' + no + ' ตัดจ่าย ' + n + ' บิล';
+      return 'ใบเสร็จ ' + no + ' ตัดจ่าย ' + n + ' บิล' + (skipped ? ' (ข้ามใบลดหนี้/รับคืน ' + skipped + ')' : '');
     }
     if (kind === 'tax_invoice') {
       const ref = normDocNo_(doc.ref_no);
