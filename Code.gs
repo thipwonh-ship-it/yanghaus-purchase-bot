@@ -243,6 +243,14 @@ function matchJstarBill_(bills, ref, total, date, invNo) {
  *   → แก้เลขบิลนั้นเป็น k (เอกสารพิมพ์จากระบบแม่นกว่ารูปถ่าย) ขึ้นรอตรวจให้คนรู้
  * นอกนั้น → สร้างบิลใหม่ ถ้ามีบิล "ยืนยันแล้ว" ที่เลขต่าง ≤2 ตัว ยอดเท่ากัน วันเดียวกัน ให้ติดป้ายว่าอาจเป็นบิลเดียวกัน (ไม่รวมเอง กันบิลจริงหาย)
  * docLines = ทุกบรรทัดในเอกสารเดียวกัน [{no, amount, pre}] — เลขที่อยู่ในเอกสารเดียวกันไม่ถือเป็นบิลเดียวกัน · src = ชื่อเอกสารสำหรับหมายเหตุ */
+/* ใบส่งของในกลุ่มเจสตาร์ที่ออกโดยบริษัทอื่น (เคสจริง 24–27 พ.ย.: "เจ สตาร์ ไทร์" เลข IV6911-000xx ไม่มี VAT แล้วเจสตาร์แม็กซ์เปิดบิลจริง IV04… ตามมา → บิลซ้ำ)
+ * ถือว่าเป็นของบริษัทอื่นเมื่อ: เลขเอกสารรูปแบบ IV####-##### (เจสตาร์แม็กซ์ไม่ใช้ขีด) หรือ เลขผู้เสียภาษีผู้ขายครบ 13 หลักและต่างจากของเจสตาร์แม็กซ์เกิน 2 ตัว
+ * (ต่างไม่เกิน 2 ตัว = อาจอ่านผิด ให้ลงเป็นบิลตามปกติ กันบิลจริงหาย · ใบส่งของสาขา JST ไม่พิมพ์เลขผู้เสียภาษี ลงตามปกติ) */
+function foreignJstarDn_(doc, no) {
+  if (/^IV\d{4}-\d+$/.test(String(no || ''))) return true;
+  const tax = String(doc.seller_tax_id || '').replace(/\D/g, '');
+  return tax.length === 13 && editDist_(tax, SUPPLIERS.JSTAR.taxId) > 2;
+}
 function resolveJstarBill_(bills, k, amount, date, docLines, src) {
   const exact = findBill_(bills, 'JSTAR|' + k);
   if (exact) { if (exact.unconf) { exact.unconf = false; exact._dirty = true; } return exact; }
@@ -298,6 +306,7 @@ function applyDoc_(bills, doc, supplier, link) {
       if (!no) return 'รอตรวจ: อ่านเลขใบส่งสินค้าไม่ได้';
       if (isClaim_(no)) return 'ข้าม: ยางเคลม/รับคืน ' + no;
       if (isReturn_(no, total)) return 'ข้าม: ใบลดหนี้/รับคืน ' + no;
+      if (foreignJstarDn_(doc, no)) return 'ข้าม: ใบส่งของบริษัทอื่น ' + no + ' (' + String(doc.seller || '-').slice(0, 30) + ') รอบิลจริงจากเจสตาร์แม็กซ์';
       const b = resolveJstarBill_(bills, no, total, date, [{ no: no, amount: total }], 'ใบส่งสินค้า');
       b._dirty = true;
       b.no = no; b.date = date || b.date; b.hasDN = true; b.srcLink = link || b.srcLink;
